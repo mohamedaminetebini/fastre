@@ -186,7 +186,7 @@ for it.
 
 ## Limits
 
-- **Programs:** only 64-bit x86 Windows programs whose own `.exe` or `.dll` takes up less than 1 GB once loaded.
+- **Programs:** only 64-bit x86 Windows programs whose own `.exe` or `.dll` takes up less than 2 GB once loaded.
   How much RAM the program uses does not matter.
 - **C-like code is a reconstruction.** Types and variable names are guesses, there are no struct definitions, and
   code believed to be unreachable is left out. Check important details with `disassemble`.

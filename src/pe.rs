@@ -66,8 +66,8 @@ impl Pe {
         let nsec = le16(b, pe + 6).ok_or_else(bad)? as usize;
         let secs_at = opt + le16(b, pe + 20).ok_or_else(bad)? as usize;
         let size = le32(b, opt + 56).ok_or_else(bad)?;
-        if size >= 1 << 30 {
-            return Err("programs of 1 GB or more in memory are not supported".into());
+        if size >= 1 << 31 {
+            return Err("programs of 2 GB or more in memory are not supported".into());
         }
         let ndirs = le32(b, opt + 108).ok_or_else(bad)?.min(16) as usize;
         let dirs = (0..16)
@@ -187,7 +187,7 @@ impl Pe {
         slots.par_sort_unstable();
         slots.dedup();
         let mut ptrs: Vec<u64> =
-            slots.par_iter().filter_map(|&s| Some((self.to_rva(self.u64(s)?)? as u64) << 32 | s as u64)).collect();
+            slots.par_iter().filter_map(|&s| Some(crate::index::pack(self.to_rva(self.u64(s)?)?, s as u64))).collect();
         ptrs.par_sort_unstable();
         self.slots = slots;
         self.ptrs = ptrs;

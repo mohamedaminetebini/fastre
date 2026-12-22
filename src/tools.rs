@@ -60,7 +60,7 @@ fn num(a: &Value, k: &str, default: usize, max: usize) -> usize {
     a[k].as_u64().map_or(default, |v| v as usize).min(max)
 }
 
-const HUGE: u32 = 100_000;
+const HUGE: usize = 100_000;
 const PART: u32 = 8192;
 
 fn leaves(i: &Instruction) -> bool {
@@ -255,7 +255,7 @@ impl Bin {
     }
 
     pub(crate) fn start_before(&self, rva: u32) -> Option<u32> {
-        let last = |l: &[u64], end: u32| l[..l.partition_point(|&x| x >> 32 <= end as u64)].last().map(|&x| (x >> 32) as u32);
+        let last = |l: &[u64], end: u32| l[..l.partition_point(|&x| index::target(x) <= end)].last().map(|&x| index::target(x));
         let before = |end: u32| last(self.idx.xrefs(), end).max(last(&self.pe.ptrs, end));
         let mut at = before(rva)?;
         while let Some(prev) = at.checked_sub(1).and_then(before).filter(|&p| self.continues(p, at)) {
@@ -264,7 +264,7 @@ impl Bin {
         Some(at)
     }
     fn start_after(&self, rva: u32) -> u32 {
-        let next = |l: &[u64], at: u32| l.get(l.partition_point(|&x| x >> 32 <= at as u64)).map_or(u32::MAX, |&x| (x >> 32) as u32);
+        let next = |l: &[u64], at: u32| l.get(l.partition_point(|&x| index::target(x) <= at)).map_or(u32::MAX, |&x| index::target(x));
         let mut at = rva;
         loop {
             let n = next(self.idx.xrefs(), at).min(next(&self.pe.ptrs, at));
@@ -373,7 +373,7 @@ impl Bin {
         for &p in index::targets(&self.pe.ptrs, rva) {
             let slot = p as u32;
             let l = self.idx.xrefs();
-            let table = l[..l.partition_point(|&x| x >> 32 <= slot as u64)].last().map(|&x| (x >> 32) as u32).filter(|t| slot - t <= 256);
+            let table = l[..l.partition_point(|&x| index::target(x) <= slot)].last().map(|&x| index::target(x)).filter(|t| slot - t <= 256);
             for f in table.into_iter().flat_map(|t| self.idx.xrefs_to(t)).filter_map(|&x| self.func_of(from(x))) {
                 out.insert(f, table != Some(slot));
             }
@@ -840,7 +840,7 @@ impl Bin {
         let f = self.func_of(rva).ok_or(format!("{} is not inside a known function; try read_memory", self.va(rva)))?;
         let mut parts = self.parts(rva);
         let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
-        if self.idx.range_at(f).is_none_or(|r| r.end - r.begin < HUGE) && !failed.contains(&f) {
+        if self.body(f).len() < HUGE && !failed.contains(&f) {
             match self.decompiled(f, None) {
                 Ok(code) => return Ok(self.show_code(a, f, &code, "")),
                 Err(e) if parts.len() < 2 => return Err(e),
@@ -858,10 +858,22 @@ impl Bin {
         Ok(self.show_code(a, f, &code, &about))
     }
 
+    fn body(&self, rva: u32) -> std::ops::Range<u32> {
+        let all = self.idx.ranges();
+        let at = all.partition_point(|r| r.begin <= rva);
+        if self.func_of(rva).is_none() {
+            return rva..rva;
+        }
+        let joined = |p: &&[Range]| p[0].func == p[1].func && p[0].end == p[1].begin;
+        let before = all[..at].windows(2).rev().take_while(joined).count();
+        let after = all[at - 1..].windows(2).take_while(joined).count();
+        all[at - 1 - before].begin..all[at - 1 + after].end
+    }
+
     fn parts(&self, rva: u32) -> Vec<std::ops::Range<u32>> {
-        let Some(r) = self.idx.range_at(rva) else { return vec![] };
-        let (mut out, mut start) = (Vec::new(), r.begin);
-        for i in decode(&self.pe, r.begin, r.end) {
+        let r = self.body(rva);
+        let (mut out, mut start) = (Vec::new(), r.start);
+        for i in decode(&self.pe, r.start, r.end) {
             let next = (i.next_ip() - self.pe.base) as u32;
             if next < r.end && (next - start >= 2 * PART || leaves(&i) && next - start >= PART) {
                 out.push(start..next);
@@ -1100,7 +1112,7 @@ pub(crate) mod tests {
             let f = b.func_of(from(x)).unwrap();
             assert!(b.function_info(f).unwrap().contains(name.as_str()));
         }
-        let l = b.idx.xrefs().iter().filter(|&&x| kind(x) == ADDR).find_map(|&x| b.text_at((x >> 32) as u32, None).filter(|t| t.text.len() >= 12));
+        let l = b.idx.xrefs().iter().filter(|&&x| kind(x) == ADDR).find_map(|&x| b.text_at(index::target(x), None).filter(|t| t.text.len() >= 12));
         let r = b.search_strings(&json!({"query": l.unwrap().text})).unwrap();
         assert!(r.contains("used by 0x"), "{r}");
         let r = b.search_strings(&json!({"query": "Microsoft Corporation"})).unwrap();
@@ -1174,7 +1186,7 @@ pub(crate) mod tests {
         let (&import, _) = old.pe.imports.iter().find(|(_, n)| n.ends_with("!GetTokenInformation")).unwrap();
         let x = from(old.idx.xrefs_to(import)[0]);
         let f = old.func_of(x).unwrap();
-        let text = old.idx.xrefs().iter().filter(|&&x| kind(x) == ADDR).map(|&x| (x >> 32) as u32).find(|&t| old.text_at(t, None).is_some_and(|t| t.text.len() > 12)).unwrap();
+        let text = old.idx.xrefs().iter().filter(|&&x| kind(x) == ADDR).map(|&x| index::target(x)).find(|&t| old.text_at(t, None).is_some_and(|t| t.text.len() > 12)).unwrap();
         old.annotate(&json!({"address": old.va(f), "name": "token_info"})).unwrap();
         old.annotate(&json!({"address": old.va(x), "note": "asks for the token here"})).unwrap();
         old.annotate(&json!({"address": old.va(text), "name": "some_text", "note": "shown to the user"})).unwrap();
@@ -1222,9 +1234,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn addresses_up_to_2_gb_fit_in_the_index() {
+        let (last, at) = (i32::MAX as u32, i32::MAX as u64);
+        let list = [index::pack(last - 1, MEM << 31 | at), index::pack(last, CALL << 31 | 5), index::pack(last, MEM << 31 | at)];
+        assert!(list.is_sorted() && index::targets(&list, last) == &list[1..]);
+        assert_eq!((index::target(list[2]), from(list[2]), kind(list[2])), (last, last, MEM));
+    }
+
+    #[test]
     fn large_functions_are_shown_in_parts() {
         let d = setup("parts");
         let b = open(&system("ntdll.dll"), &d).unwrap();
+        let split = b.idx.ranges().windows(2).find(|p| p[0].begin == p[0].func && p[1].func == p[0].func && p[0].end == p[1].begin).unwrap();
+        let whole = b.body(split[0].begin);
+        assert!(whole.start == split[0].begin && whole.end >= split[1].end && b.body(split[1].begin) == whole);
         let r = *b.idx.ranges().iter().filter(|r| r.func == r.begin).max_by_key(|r| r.end - r.begin).unwrap();
         let parts = b.parts(r.begin);
         assert!(parts.len() > 1 && parts[0].start == r.begin && parts.last().unwrap().end == r.end);

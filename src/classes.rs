@@ -1,4 +1,4 @@
-use crate::index::Index;
+use crate::index::{target, Index};
 use crate::pe::Pe;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -74,7 +74,7 @@ impl Table {
 impl Classes {
     pub fn load(pe: &Pe, idx: &Index) -> Classes {
         let read = |&p: &u64| {
-            let locator = (p >> 32) as u32;
+            let locator = target(p);
             let b = pe.at(locator);
             let found = b.get(..4) == Some(&[1, 0, 0, 0]) && b.get(20..24) == Some(&locator.to_le_bytes()) && !pe.is_exec(locator);
             found.then(|| Table::read(pe, idx, p as u32, locator))?

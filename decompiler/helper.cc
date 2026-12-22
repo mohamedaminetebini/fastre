@@ -7,7 +7,7 @@
 using namespace std;
 using namespace ghidra;
 
-static const uintb EXIT = 0x40000000;
+static const uintb EXIT = 0x80000000;
 
 struct Sec { uintb va, off, fsize, msize; bool ro; };
 
@@ -30,7 +30,7 @@ public:
     }
     for (auto &h : hidden)
       if (a >= h.first && a < h.second) {
-        memcpy(ptr, "\xe9\xfb\xff\xff\x3f", min(size, 5));
+        memcpy(ptr, "\xe9\xfb\xff\xff\x7f", min(size, 5));
         return;
       }
     bool any = false;

@@ -36,7 +36,7 @@ fn bytes<T: Pod>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-const MAGIC: u64 = u64::from_le_bytes(*b"FASTRE02");
+const MAGIC: u64 = u64::from_le_bytes(*b"FASTRE03");
 const HEADER: usize = 48;
 const KEEP: usize = 5;
 
@@ -144,17 +144,25 @@ fn prune(cache: &Path) {
     }
 }
 
+pub fn pack(target: u32, rest: u64) -> u64 {
+    (target as u64) << 33 | rest
+}
+
+pub fn target(x: u64) -> u32 {
+    (x >> 33) as u32
+}
+
 pub fn targets(list: &[u64], key: u32) -> &[u64] {
-    let a = list.partition_point(|&x| x >> 32 < key as u64);
-    let b = a + list[a..].partition_point(|&x| x >> 32 == key as u64);
+    let a = list.partition_point(|&x| target(x) < key);
+    let b = a + list[a..].partition_point(|&x| target(x) == key);
     &list[a..b]
 }
 
 pub fn from(x: u64) -> u32 {
-    x as u32 & 0x3fff_ffff
+    x as u32 & 0x7fff_ffff
 }
 pub fn kind(x: u64) -> u64 {
-    x >> 30 & 3
+    x >> 31 & 3
 }
 
 fn range_at(ranges: &[Range], rva: u32) -> Option<&Range> {
@@ -188,7 +196,7 @@ fn scan(pe: &Pe, r: &Range, out: &mut Vec<u64>) {
         }
         for (t, k) in refs(pe, &i).into_iter().flatten() {
             if k != JUMP || t < r.begin || t >= r.end {
-                out.push((t as u64) << 32 | k << 30 | (i.ip() - pe.base));
+                out.push(pack(t, k << 31 | (i.ip() - pe.base)));
             }
         }
     }
@@ -282,7 +290,7 @@ fn table_ranges(pe: &Pe) -> Vec<Range> {
         .flat_map_iter(|&(begin, _, unwind)| {
             let f = funclets(pe, unwind);
             let f = if f.binary_search(&begin).is_ok() { vec![] } else { f };
-            f.into_iter().map(move |x| (x as u64) << 32 | begin as u64)
+            f.into_iter().map(move |x| pack(x, begin as u64))
         })
         .collect();
     owned.par_sort_unstable();
@@ -325,12 +333,12 @@ fn build(pe: &Pe, log: &dyn Fn(String)) -> Built {
         let mut starts: Vec<u32> = new
             .par_iter()
             .filter(|&&x| kind(x) != MEM)
-            .map(|&x| (x >> 32) as u32)
+            .map(|&x| target(x))
             .filter(|&t| pe.is_exec(t) && range_at(&ranges, t).is_none())
             .collect();
         xrefs.extend(new);
         if round == 0 {
-            starts.extend(pe.ptrs.iter().map(|&p| (p >> 32) as u32).chain([pe.entry]).chain(pe.go_names.keys().copied()).filter(|&t| pe.is_exec(t) && range_at(&ranges, t).is_none()));
+            starts.extend(pe.ptrs.iter().map(|&p| target(p)).chain([pe.entry]).chain(pe.go_names.keys().copied()).filter(|&t| pe.is_exec(t) && range_at(&ranges, t).is_none()));
         }
         starts.par_sort_unstable();
         starts.dedup();
@@ -352,13 +360,13 @@ fn build(pe: &Pe, log: &dyn Fn(String)) -> Built {
         ranges.par_sort_unstable_by_key(|r| r.begin);
     }
     xrefs.par_sort_unstable();
-    let mut frags: Vec<u64> = ranges.iter().filter(|r| r.func != r.begin).map(|r| (r.func as u64) << 32 | r.begin as u64).collect();
+    let mut frags: Vec<u64> = ranges.iter().filter(|r| r.func != r.begin).map(|r| pack(r.func, r.begin as u64)).collect();
     frags.par_sort_unstable();
     let mut sources: Vec<Source> = xrefs
         .par_iter()
         .filter(|&&x| kind(x) >= ADDR)
         .filter_map(|&x| {
-            let (path, len, line) = location(pe, (x >> 32) as u32)?;
+            let (path, len, line) = location(pe, target(x))?;
             Some(Source { path, len, line, func: range_at(&ranges, from(x))?.func })
         })
         .collect();
