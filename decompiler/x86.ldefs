@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<language_definitions>
+  <language processor="x86" endian="little" size="64" variant="default" version="4.9"
+            slafile="x86-64.sla" processorspec="x86-64.pspec" id="x86:LE:64:default">
+    <description>Intel/AMD 64-bit x86</description>
+    <compiler name="Visual Studio" spec="x86-64-win.cspec" id="windows"/>
+    <compiler name="golang" spec="x86-64-golang.cspec" id="golang"/>
+  </language>
+</language_definitions>
