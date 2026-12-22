@@ -24,6 +24,7 @@ pub struct Pe {
     pub ptrs: Vec<u64>,
     pub imports: HashMap<u32, String>,
     pub exports: HashMap<u32, String>,
+    pub go_names: HashMap<u32, String>,
 }
 
 fn le32(b: &[u8], o: usize) -> Option<u32> {
@@ -44,6 +45,7 @@ impl Pe {
         pe.load_relocs();
         pe.load_imports();
         pe.exports = pe.export_names().into_iter().collect();
+        pe.go_names = pe.load_go_names().unwrap_or_default();
         Ok(pe)
     }
 
@@ -89,7 +91,7 @@ impl Pe {
         }
         secs.sort_by_key(|s| s.va);
         let (base, entry) = (le64(b, opt + 24).ok_or_else(bad)?, le32(b, opt + 16).ok_or_else(bad)?);
-        Ok(Pe { map, base, size, entry, secs, dirs, slots: vec![], ptrs: vec![], imports: HashMap::new(), exports: HashMap::new() })
+        Ok(Pe { map, base, size, entry, secs, dirs, slots: vec![], ptrs: vec![], imports: HashMap::new(), exports: HashMap::new(), go_names: HashMap::new() })
     }
 
     pub fn file_len(&self) -> usize {
@@ -220,6 +222,43 @@ impl Pe {
             }
         }
         self.imports = out;
+    }
+
+    pub fn is_go(&self) -> bool {
+        self.secs.iter().any(|s| s.write && self.at(s.va).starts_with(b"\xff Go buildinf:"))
+    }
+
+    fn load_go_names(&self) -> Option<HashMap<u32, String>> {
+        if !self.is_go() {
+            return None;
+        }
+        let is_header = |b: &[u8]| matches!(b[0], 0xf0 | 0xf1) && b[1..] == [0xff, 0xff, 0xff, 0, 0, 1, 8];
+        let find = |test: &dyn Fn(&[u8]) -> bool| {
+            self.secs.iter().filter(|s| !s.exec).find_map(|s| Some(s.va + 8 * self.at(s.va).chunks_exact(8).position(test)? as u32))
+        };
+        let table = find(&is_header)?;
+        let b = self.at(table);
+        let field = |n: usize| le64(b, 8 + 8 * n);
+        let text = match field(2)? {
+            0 => {
+                let module = find(&|b| b == (self.base + table as u64).to_le_bytes())?;
+                self.to_rva(self.u64(module.checked_add(176)?)?)?
+            }
+            va => self.to_rva(va)?,
+        };
+        let names = table.checked_add(u32::try_from(field(3)?).ok()?)?;
+        let funcs = b.get(usize::try_from(field(7)?).ok()?..)?;
+        let count = usize::try_from(field(0)?).ok()?.min(funcs.len() / 8);
+        let found: HashMap<u32, String> = (0..count)
+            .filter_map(|i| {
+                let at = text.checked_add(le32(funcs, 8 * i)?)?;
+                let name = self.cstr(names.checked_add(le32(funcs, (le32(funcs, 8 * i + 4)? as usize).checked_add(4)?)?)?);
+                (self.is_exec(at) && !name.is_empty() && !name.starts_with("go:")).then_some((at, name))
+            })
+            .collect();
+        let known = self.runtime_functions();
+        let agree = known.iter().filter(|r| found.contains_key(&r.0)).count();
+        (known.is_empty() || agree * 2 > known.len()).then_some(found)
     }
 
     pub fn export_names(&self) -> Vec<(u32, String)> {

@@ -3,9 +3,9 @@
 Fast reverse engineering of very large Windows programs, made for AI agents.
 
 fastre is an [MCP](https://modelcontextprotocol.io) server written in Rust. Instead of analysing a
-whole program first, it reads the function table already in the file, records every reference on all
+whole program first, it reads the function table already in the file, records every reference using several
 CPU cores, and works out the rest when asked. A 543 MB program with 675,000 functions is indexed in
-about half a second once the file is in memory. After that, most questions take a few milliseconds.
+about 1.5 seconds on 6 cores once the file is in memory. After that, most questions take a few milliseconds.
 
 It can:
 
@@ -83,6 +83,7 @@ In a JSON configuration, add `"env": { "FASTRE_CORES": "4" }` next to `command` 
 | `open_binary` | Opens and indexes a program |
 | `search_strings` | Finds text and the functions that use it |
 | `search_sources` | Finds functions by original source file (Rust programs) |
+| `search_names` | Finds functions by name: saved names, exports, and the names built into Go programs |
 | `search_imports` | Finds the Windows functions a program uses |
 | `function_info` | Summarises a function: calls, callers, strings, source files |
 | `xrefs` | Shows everything that refers to an address |
@@ -127,6 +128,7 @@ can also be mistaken for a close relative that is still there.
 - Decompiled types and variable names are guesses, there are no struct definitions, and code the engine
   believes can never run is left out. Check details that matter in the assembly.
 - Decompiling usually takes 0.1 s, but tens of seconds for huge functions. It stops after 60 s.
+- Go function names are read from programs built with Go 1.18 or newer.
 - Calls through registers and vtables are not resolved.
 - Code that nothing refers to, and that the function table does not list, is not indexed.
 - Neighbouring Rust strings can appear joined, and very small functions may have an estimated end.

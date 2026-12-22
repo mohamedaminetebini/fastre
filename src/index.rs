@@ -36,7 +36,7 @@ fn bytes<T: Pod>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-const MAGIC: u64 = u64::from_le_bytes(*b"FASTRE01");
+const MAGIC: u64 = u64::from_le_bytes(*b"FASTRE02");
 const HEADER: usize = 48;
 const KEEP: usize = 5;
 
@@ -330,7 +330,7 @@ fn build(pe: &Pe, log: &dyn Fn(String)) -> Built {
             .collect();
         xrefs.extend(new);
         if round == 0 {
-            starts.extend(pe.ptrs.iter().map(|&p| (p >> 32) as u32).chain([pe.entry]).filter(|&t| pe.is_exec(t) && range_at(&ranges, t).is_none()));
+            starts.extend(pe.ptrs.iter().map(|&p| (p >> 32) as u32).chain([pe.entry]).chain(pe.go_names.keys().copied()).filter(|&t| pe.is_exec(t) && range_at(&ranges, t).is_none()));
         }
         starts.par_sort_unstable();
         starts.dedup();

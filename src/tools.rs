@@ -57,6 +57,10 @@ fn num(a: &Value, k: &str, default: usize, max: usize) -> usize {
     a[k].as_u64().map_or(default, |v| v as usize).min(max)
 }
 
+fn ident(n: &str) -> String {
+    n.rsplit('!').next().unwrap_or(n).replace(|c: char| !c.is_ascii_alphanumeric() && !"_:.$".contains(c), "_")
+}
+
 fn section(o: &mut String, title: &str, items: &[String], max: usize) {
     if items.is_empty() {
         return;
@@ -82,7 +86,7 @@ fn page<T>(out: &mut String, a: &Value, items: &[T], mut line: impl FnMut(&mut S
 }
 
 const PAGING: [(&str, &str, &str); 2] = [("limit", "integer", "Results per page (default 30, max 300)"), ("offset", "integer", "Results to skip")];
-const ADDRESS: (&str, &str, &str) = ("address", "string", "Hex address such as 0x140001000, a name given with annotate, an export, or an import such as CreateFileW");
+const ADDRESS: (&str, &str, &str) = ("address", "string", "Hex address such as 0x140001000, a function name from search_names or annotate, or an import such as CreateFileW");
 
 pub fn list() -> Value {
     let tool = |name: &str, about: &str, need: &[(&str, &str, &str)], opt: &[(&str, &str, &str)]| {
@@ -106,6 +110,8 @@ pub fn list() -> Value {
             &[("regex", "boolean", "Treat query as a regular expression (UTF-8 only)"), ("case_sensitive", "boolean", "Default false"), limit, offset]),
         tool("search_sources", "Rust programs only: find source files by path, taken from panic locations. If exactly one file matches, lists its functions.",
             &[("query", "string", "Part of a source path, such as voice or http/src/client.rs")], &[limit, offset]),
+        tool("search_names", "Find functions by name: names saved with annotate, exports, and the names built into Go programs.",
+            &[("query", "string", "Part of a name, such as login or http.(*Client).Do")], &[limit, offset]),
         tool("search_imports", "List imported Windows API functions matching a name, with how often each is used.",
             &[("query", "string", "Part of a dll or function name")], &[limit, offset]),
         tool("function_info", "Summarise the function at an address: size, source files, callers, callees, imports and strings.", &[ADDRESS], &[]),
@@ -156,6 +162,7 @@ impl App {
             "carry_notes" => b.carry_notes(a),
             "search_strings" => b.search_strings(a),
             "search_sources" => b.search_sources(a),
+            "search_names" => b.search_names(a),
             "search_imports" => b.search_imports(a),
             "function_info" => b.function_info(b.address(a)?),
             "xrefs" => b.xrefs(a),
@@ -193,9 +200,10 @@ impl Bin {
             return rva.filter(|&r| self.pe.section(r).is_some()).ok_or(format!("{s} is outside the program"));
         }
         let named = |m: &HashMap<u32, String>| {
-            m.iter().filter(|(_, n)| n.eq_ignore_ascii_case(s) || n.rsplit('!').next().is_some_and(|x| x.eq_ignore_ascii_case(s))).map(|(&r, _)| r).min()
+            let same = |n: &str| n.eq_ignore_ascii_case(s) || n.rsplit('!').next().is_some_and(|x| x.eq_ignore_ascii_case(s)) || ident(n) == s;
+            m.iter().filter(|(_, n)| same(n)).map(|(&r, n)| (n != s, r)).min().map(|m| m.1)
         };
-        named(&self.pe.exports).or_else(|| named(&self.pe.imports)).ok_or(format!("no address, saved name, export or import called {s}"))
+        named(&self.pe.exports).or_else(|| named(&self.pe.go_names)).or_else(|| named(&self.pe.imports)).ok_or(format!("no address, saved name, function or import called {s}; try search_names"))
     }
 
     pub(crate) fn func_of(&self, rva: u32) -> Option<u32> {
@@ -210,7 +218,7 @@ impl Bin {
         if let Some(n) = self.saved_name(rva) {
             return Some(n);
         }
-        if let Some(n) = self.pe.exports.get(&rva).or_else(|| self.pe.imports.get(&rva)) {
+        if let Some(n) = self.pe.exports.get(&rva).or_else(|| self.pe.go_names.get(&rva)).or_else(|| self.pe.imports.get(&rva)) {
             return Some(n.clone());
         }
         if rva == self.pe.entry {
@@ -369,8 +377,8 @@ impl Bin {
         let mut files: Vec<&[u8]> = self.idx.sources().iter().map(|s| &self.pe.at(s.path)[..s.len as usize]).collect();
         files.dedup();
         let mut o = format!(
-            "{} MB, base 0x{:x}, entry {}\n{} functions, plus {parts} cleanup/split parts attached to them\n{} references, {} imports, {} exports, {} Rust source files named\nSections:\n",
-            self.pe.file_len() >> 20, self.pe.base, self.va(self.pe.entry), r.len() - parts, self.idx.xrefs().len(), self.pe.imports.len(), self.pe.exports.len(), files.len()
+            "{} MB, base 0x{:x}, entry {}\n{} functions, plus {parts} cleanup/split parts attached to them\n{} references, {} imports, {} exports, {} Rust source files named, {} Go function names\nSections:\n",
+            self.pe.file_len() >> 20, self.pe.base, self.va(self.pe.entry), r.len() - parts, self.idx.xrefs().len(), self.pe.imports.len(), self.pe.exports.len(), files.len(), self.pe.go_names.len()
         );
         for s in &self.pe.secs {
             let _ = writeln!(o, "  {:<9} {} {:>9} KB{}", s.name, self.va(s.va), s.vsize >> 10, if s.exec { "  code" } else { "" });
@@ -462,6 +470,19 @@ impl Bin {
         let mut o = format!("{} source files match\n", files.len());
         page(&mut o, a, &files, |o, (p, c)| {
             let _ = writeln!(o, "{:>6} functions  {p}", count(c));
+        });
+        Ok(o)
+    }
+
+    fn search_names(&self, a: &Value) -> Res {
+        let q = text_arg(a, "query")?.to_ascii_lowercase();
+        let saved = self.notes.items.iter().map(|(r, n)| (r, &n.name));
+        let all: BTreeMap<&u32, &String> = self.pe.go_names.iter().chain(&self.pe.exports).chain(saved.filter(|(_, n)| !n.is_empty())).collect();
+        let mut v: Vec<(&String, &u32)> = all.into_iter().filter(|(_, n)| n.to_ascii_lowercase().contains(&q)).map(|(r, n)| (n, r)).collect();
+        v.sort();
+        let mut o = format!("{} names match\n", v.len());
+        page(&mut o, a, &v, |o, (n, r)| {
+            let _ = writeln!(o, "{} {n}", self.va(**r));
         });
         Ok(o)
     }
@@ -816,14 +837,12 @@ impl Bin {
     fn request(&self, f: u32, all_switches: bool) -> Res {
         let dir = crate::decompile::folder()?;
         let plain = |p: &Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
-        let is_go = self.pe.secs.iter().any(|s| s.write && self.pe.at(s.va).starts_with(b"\xff Go buildinf:"));
-        let mut q = format!("spec {}\nfile {}\nabi {}\n", plain(&dir.join("spec")), plain(&self.path), if is_go { "golang" } else { "windows" });
+        let mut q = format!("spec {}\nfile {}\nabi {}\n", plain(&dir.join("spec")), plain(&self.path), if self.pe.is_go() { "golang" } else { "windows" });
         let base = self.pe.base;
         let va = |r: u32| base + r as u64;
         for s in &self.pe.secs {
             let _ = writeln!(q, "sec {:x} {:x} {:x} {:x} {}", va(s.va), s.raw, s.rsize, s.vsize.max(1), !s.write as u8);
         }
-        let ident = |n: &str| n.rsplit('!').next().unwrap_or(n).replace(|c: char| !c.is_ascii_alphanumeric() && !"_:.$".contains(c), "_");
         let fname = |r: u32| self.name(r).map_or(format!("fn_{:x}", va(r)), |n| ident(&n));
         let (mut funcs, mut noret, mut returns, mut data, mut read) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeMap::new(), BTreeSet::new());
         let pieces = self.idx.pieces(f);
@@ -1102,6 +1121,60 @@ pub(crate) mod tests {
             }
         }
         assert!(tables > 10 && good == all, "{tables} tables, {good} of {all} targets are instructions");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn go_names_are_read_and_checked() {
+        let d = setup("go");
+        let mut file = std::fs::read(system("whoami.exe")).unwrap();
+        let pe = Pe::open(&system("whoami.exe")).unwrap();
+        let sec = |n: &str| pe.secs.iter().find(|s| s.name == n).unwrap();
+        let (text, data, at) = (sec(".text"), sec(".data").raw as usize, sec(".rdata").raw as usize + 4104);
+        let funcs = pe.runtime_functions();
+        let (names_at, list_at) = (72, 72 + 32 * funcs.len());
+        let mut table = vec![0u8; list_at + 16 * funcs.len()];
+        table[..8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        for (n, v) in [(0, funcs.len() as u64), (2, pe.base + text.va as u64), (3, names_at as u64), (7, list_at as u64)] {
+            table[8 + 8 * n..16 + 8 * n].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, f) in funcs.iter().enumerate() {
+            let name = format!("main.(*App).Step{i}");
+            table[names_at + 32 * i..][..name.len()].copy_from_slice(name.as_bytes());
+            let (start, info) = (f.0 - text.va, 8 * funcs.len() + 8 * i);
+            for (o, v) in [(8 * i, start), (8 * i + 4, info as u32), (info, start), (info + 4, 32 * i as u32)] {
+                table[list_at + o..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        file[data..data + 14].copy_from_slice(b"\xff Go buildinf:");
+        file[at..at + table.len()].copy_from_slice(&table);
+        let path = d.join("go.exe");
+        let load = |f: &[u8]| {
+            std::fs::write(&path, f).unwrap();
+            open(&path, &d).unwrap()
+        };
+        let b = load(&file);
+        assert_eq!(b.pe.go_names.len(), funcs.len());
+        let want = b.va(funcs[3].0);
+        assert!(b.search_names(&json!({"query": "app).step3"})).unwrap().contains(&format!("{want} main.(*App).Step3\n")));
+        for name in ["main.(*App).Step3", "main.__App_.Step3"] {
+            assert_eq!(b.address(&json!({"address": name})).unwrap(), funcs[3].0);
+        }
+        drop(b);
+        let mut newer = file.clone();
+        newer[at + 24..at + 32].fill(0);
+        assert!(load(&newer).pe.go_names.is_empty());
+        newer[data + 64..data + 72].copy_from_slice(&(pe.base + sec(".rdata").va as u64 + 4104).to_le_bytes());
+        newer[data + 240..data + 248].copy_from_slice(&(pe.base + text.va as u64).to_le_bytes());
+        assert_eq!(load(&newer).pe.go_names.len(), funcs.len());
+        let mut wrong = file.clone();
+        wrong[at + 24] ^= 1;
+        assert!(load(&wrong).pe.go_names.is_empty(), "names that do not fit the functions are not used");
+        for i in 0..72 + 40 {
+            let mut bad = file.clone();
+            bad[at + if i < 72 { i } else { list_at + i - 72 }] ^= 0xff;
+            let _ = load(&bad).summary();
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 
