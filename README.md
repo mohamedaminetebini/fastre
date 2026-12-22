@@ -122,7 +122,8 @@ can also be mistaken for a close relative that is still there.
 
 ## Limits
 
-- Only 64-bit x86 Windows programs that take less than 1 GB in memory.
+- Only 64-bit x86 Windows programs whose own `.exe` or `.dll` takes up less than 1 GB once loaded. How much
+  RAM the program uses does not matter.
 - Decompiled types and variable names are guesses, there are no struct definitions, and code the engine
   believes can never run is left out. Check details that matter in the assembly.
 - Decompiling usually takes 0.1 s, but tens of seconds for huge functions. It stops after 60 s.
