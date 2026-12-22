@@ -117,6 +117,7 @@ Start a new session and try:
 | Written in | Works | Extra help |
 |---|---|---|
 | Any language compiled to 64-bit Windows code | Text, imports, callers, assembly, C-like code | Names of exported functions |
+| C++ (Microsoft compiler) | Same | Names of classes and their virtual functions, where the program contains them |
 | Go 1.18 or newer | Same | Names of nearly all functions |
 | Rust | Same | Original source files and line numbers, where the program contains them |
 | .NET, Java, Python, JavaScript | Only the native parts | The app's own code is not native, so use a tool made for that language |
@@ -127,7 +128,7 @@ Start a new session and try:
 |---|---|---|
 | **Open** | `open_binary` | Opens and indexes a program |
 | **Find** | `search_strings` | Finds text and the functions that use it |
-| | `search_names` | Finds functions by name: saved, exported, or built into Go programs |
+| | `search_names` | Finds functions by name: saved, exported, built into Go programs, or from C++ classes (`AudioPlayer::virtual_3`) |
 | | `search_sources` | Finds functions by original source file (Rust) |
 | | `search_imports` | Finds the Windows functions a program uses |
 | **Understand** | `function_info` | Summarises a function: callers, calls, text, source files |
@@ -191,7 +192,9 @@ for it.
   code believed to be unreachable is left out. Check important details with `disassemble`.
 - **Huge functions** (over 100 KB, or too complex to finish in 45 seconds) are decompiled in parts of about 8 KB.
   Each part takes about a second and shows where it continues. Values that only other parts use can be missing.
-- **Indirect calls,** such as C++ virtual functions, are not followed.
+- **Indirect calls,** such as C++ virtual functions, are not followed automatically. For programs that contain C++
+  class names, fastre names the virtual functions and lists the versions a call could reach. Many programs leave out
+  some or all of these names, and only the format of Microsoft's compiler is supported.
 - **Hidden code:** code that nothing refers to, and that the program doesn't list, is not found.
 - **Small inaccuracies:** neighbouring Rust texts can appear joined, and the end of very small functions may be
   estimated.
@@ -218,6 +221,7 @@ Everything else, such as decompiling, is worked out only when asked.
 | `src/main.rs` | MCP server and command line |
 | `src/tools.rs` | The tools |
 | `src/pe.rs` | Reads the file format and Go names |
+| `src/classes.rs` | Reads C++ classes and their virtual functions |
 | `src/index.rs` | Builds and saves the index |
 | `src/notes.rs` | Stores names and notes |
 | `src/matching.rs` | Finds a function or data in another version |

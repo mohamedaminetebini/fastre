@@ -141,7 +141,7 @@ impl Pe {
         le64(self.at(rva), 0)
     }
 
-    fn cstr(&self, rva: u32) -> String {
+    pub fn cstr(&self, rva: u32) -> String {
         let b = self.at(rva);
         let b = &b[..b.len().min(4096)];
         String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned()

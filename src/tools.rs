@@ -1,3 +1,4 @@
+use crate::classes::{Classes, Table};
 use crate::index::{self, decode, from, kind, location, refs, Index, Range, ADDR, CALL, JUMP, MEM};
 use crate::notes::{self, Notes};
 use crate::pe::Pe;
@@ -16,6 +17,7 @@ type Res = Result<String, String>;
 pub struct Bin {
     pub(crate) pe: Pe,
     pub(crate) idx: Index,
+    pub(crate) classes: Classes,
     notes: Notes,
     path: PathBuf,
     code: Mutex<(String, String)>,
@@ -119,11 +121,11 @@ pub fn list() -> Value {
             &[("regex", "boolean", "Treat query as a regular expression (UTF-8 only)"), ("case_sensitive", "boolean", "Default false"), limit, offset]),
         tool("search_sources", "Rust programs only: find source files by path, taken from panic locations. If exactly one file matches, lists its functions.",
             &[("query", "string", "Part of a source path, such as voice or http/src/client.rs")], &[limit, offset]),
-        tool("search_names", "Find functions by name: names saved with annotate, exports, and the names built into Go programs.",
+        tool("search_names", "Find functions by name: names saved with annotate, exports, names built into Go programs, and C++ classes. AudioPlayer::virtual_3 is virtual function 3 of that class (counting from 0), and AudioPlayer::vftable its table of virtual functions.",
             &[("query", "string", "Part of a name, such as login or http.(*Client).Do")], &[limit, offset]),
         tool("search_imports", "List imported Windows API functions matching a name, with how often each is used.",
             &[("query", "string", "Part of a dll or function name")], &[limit, offset]),
-        tool("function_info", "Summarise the function at an address: size, source files, callers, callees, imports and strings.", &[ADDRESS], &[]),
+        tool("function_info", "Summarise the function at an address: size, source files, callers, callees, imports and strings. For a C++ virtual function, also its versions in related classes; for a class table (::vftable), its base classes and functions.", &[ADDRESS], &[]),
         tool("xrefs", "List the code and data that refer to an address, string, function or import.", &[ADDRESS], &[limit, offset]),
         tool("decompile", "Show a function as C-like code, with known names, strings and notes. Types and variable names are guesses; check important details with disassemble. Code it believes can never run is left out. Usually well under a second; up to a minute for large functions. Functions too large to decompile whole are shown in parts: the part containing the address.",
             &[ADDRESS], &[("limit", "integer", "Lines to show (default 400, max 3000)"), ("offset", "integer", "Lines to skip")]),
@@ -160,7 +162,7 @@ impl App {
             let (idx, built) = Index::open(&pe, &cache_dir(), &stem, &|s| eprintln!("{s}"))?;
             note = if built { "Indexed now and saved.\n" } else { "Loaded the saved index.\n" };
             let notes = Notes::open(&notes::dir(), &path, idx.hash(), pe.base)?;
-            self.bins.insert(path.clone(), Bin { pe, idx, notes, path: path.clone(), code: Default::default(), failed: Default::default(), stamp: now });
+            self.bins.insert(path.clone(), Bin { classes: Classes::load(&pe, &idx), pe, idx, notes, path: path.clone(), code: Default::default(), failed: Default::default(), stamp: now });
         }
         self.last = Some(path.clone());
         let b = self.bins.get_mut(&path).unwrap();
@@ -212,7 +214,7 @@ impl Bin {
             let same = |n: &str| n.eq_ignore_ascii_case(s) || n.rsplit('!').next().is_some_and(|x| x.eq_ignore_ascii_case(s)) || ident(n) == s;
             m.iter().filter(|(_, n)| same(n)).map(|(&r, n)| (n != s, r)).min().map(|m| m.1)
         };
-        named(&self.pe.exports).or_else(|| named(&self.pe.go_names)).or_else(|| named(&self.pe.imports)).ok_or(format!("no address, saved name, function or import called {s}; try search_names"))
+        named(&self.pe.exports).or_else(|| named(&self.pe.go_names)).or_else(|| named(&self.classes.names)).or_else(|| named(&self.pe.imports)).ok_or(format!("no address, saved name, function or import called {s}; try search_names"))
     }
 
     pub(crate) fn func_of(&self, rva: u32) -> Option<u32> {
@@ -227,7 +229,7 @@ impl Bin {
         if let Some(n) = self.saved_name(rva) {
             return Some(n);
         }
-        if let Some(n) = self.pe.exports.get(&rva).or_else(|| self.pe.go_names.get(&rva)).or_else(|| self.pe.imports.get(&rva)) {
+        if let Some(n) = self.pe.exports.get(&rva).or_else(|| self.pe.go_names.get(&rva)).or_else(|| self.classes.names.get(&rva)).or_else(|| self.pe.imports.get(&rva)) {
             return Some(n.clone());
         }
         if rva == self.pe.entry {
@@ -341,7 +343,7 @@ impl Bin {
         if let Some(n) = self.saved_name(rva) {
             return Some(n);
         }
-        if let Some(i) = self.pe.imports.get(&rva) {
+        if let Some(i) = self.pe.imports.get(&rva).or_else(|| self.classes.names.get(&rva).filter(|_| !self.pe.is_exec(rva))) {
             return Some(i.clone());
         }
         if self.pe.is_exec(rva) {
@@ -386,8 +388,8 @@ impl Bin {
         let mut files: Vec<&[u8]> = self.idx.sources().iter().map(|s| &self.pe.at(s.path)[..s.len as usize]).collect();
         files.dedup();
         let mut o = format!(
-            "{} MB, base 0x{:x}, entry {}\n{} functions, plus {parts} cleanup/split parts attached to them\n{} references, {} imports, {} exports, {} Rust source files named, {} Go function names\nSections:\n",
-            self.pe.file_len() >> 20, self.pe.base, self.va(self.pe.entry), r.len() - parts, self.idx.xrefs().len(), self.pe.imports.len(), self.pe.exports.len(), files.len(), self.pe.go_names.len()
+            "{} MB, base 0x{:x}, entry {}\n{} functions, plus {parts} cleanup/split parts attached to them\n{} references, {} imports, {} exports, {} Rust source files named, {} Go function names, {} C++ class tables\nSections:\n",
+            self.pe.file_len() >> 20, self.pe.base, self.va(self.pe.entry), r.len() - parts, self.idx.xrefs().len(), self.pe.imports.len(), self.pe.exports.len(), files.len(), self.pe.go_names.len(), self.classes.tables.len()
         );
         for s in &self.pe.secs {
             let _ = writeln!(o, "  {:<9} {} {:>9} KB{}", s.name, self.va(s.va), s.vsize >> 10, if s.exec { "  code" } else { "" });
@@ -486,7 +488,7 @@ impl Bin {
     fn search_names(&self, a: &Value) -> Res {
         let q = text_arg(a, "query")?.to_ascii_lowercase();
         let saved = self.notes.items.iter().map(|(r, n)| (r, &n.name));
-        let all: BTreeMap<&u32, &String> = self.pe.go_names.iter().chain(&self.pe.exports).chain(saved.filter(|(_, n)| !n.is_empty())).collect();
+        let all: BTreeMap<&u32, &String> = self.classes.names.iter().chain(&self.pe.go_names).chain(&self.pe.exports).chain(saved.filter(|(_, n)| !n.is_empty())).collect();
         let mut v: Vec<(&String, &u32)> = all.into_iter().filter(|(_, n)| n.to_ascii_lowercase().contains(&q)).map(|(r, n)| (n, r)).collect();
         v.sort();
         let mut o = format!("{} names match\n", v.len());
@@ -507,7 +509,24 @@ impl Bin {
         Ok(o)
     }
 
+    fn class_info(&self, table: &Table) -> String {
+        let mut o = format!("{}  {}, table of {} virtual functions\n", self.va(table.at), table.title(), table.funcs.len());
+        let related = |derived: bool| {
+            let other = self.classes.tables.iter().filter(|t| t.at != table.at && if derived { t.extends(table) } else { table.extends(t) });
+            other.map(|t| self.label(t.at)).collect::<Vec<_>>()
+        };
+        section(&mut o, "Base classes", &related(false), 20);
+        section(&mut o, "Derived classes", &related(true), 40);
+        section(&mut o, "Virtual functions", &table.funcs.iter().enumerate().map(|(n, &f)| format!("{n}: {}", self.label(f))).collect::<Vec<_>>(), 200);
+        let users: BTreeSet<u32> = self.idx.xrefs_to(table.at).iter().filter_map(|&x| self.func_of(from(x))).collect();
+        section(&mut o, "Used by (constructors and destructors)", &users.iter().map(|&f| self.label(f)).collect::<Vec<_>>(), 20);
+        o
+    }
+
     fn function_info(&self, rva: u32) -> Res {
+        if let Some(t) = self.classes.tables.iter().find(|t| t.at == rva) {
+            return Ok(self.class_info(t));
+        }
         let f = self.func_of(rva).ok_or(format!("{} is not inside a known function; try xrefs or read_memory", self.va(rva)))?;
         let pieces = self.idx.pieces(f);
         let main = pieces[0];
@@ -557,9 +576,13 @@ impl Bin {
         show("Windows API", apis.into_iter().collect(), 40);
         show("Calls", calls.iter().map(|(&t, n)| format!("{}{}{}", self.label(t), if *n > 1 { format!(" x{n}") } else { String::new() }, self.hint(t))).collect(), 40);
         show("Called from", callers.iter().map(|&c| format!("{}{}", self.label(c), self.hint(c))).collect(), 20);
+        let labels = |v: Vec<u32>| v.into_iter().map(|f| self.label(f)).collect();
+        show("In the virtual function tables of", self.classes.uses(f).iter().map(|u| format!("{}, function {}", self.label(self.classes.tables[u.1 as usize].at), u.2)).collect(), 12);
+        show("Replaces, from base classes", labels(self.classes.versions(f, false)), 12);
+        show("Replaced in derived classes by", labels(self.classes.versions(f, true)), 40);
         show("Address stored in data (vtables, callbacks)", stored.iter().map(|&p| self.va(p as u32)).collect(), 8);
         if indirect > 0 {
-            let _ = writeln!(o, "{indirect} calls through registers or vtables cannot be resolved here");
+            let _ = writeln!(o, "{indirect} calls through registers or vtables cannot be resolved here{}", if self.classes.tables.is_empty() { "" } else { "; if the object's class is known, a call through table offset 0x18 is its virtual_3 (offset / 8)" });
         }
         Ok(o)
     }
@@ -791,6 +814,9 @@ impl Bin {
     fn data_label(&self, code: &[Instruction], n: usize, rva: u32, k: u64) -> Option<(usize, String)> {
         if let Some(n) = self.saved_name(rva) {
             return Some((8, n));
+        }
+        if let Some(n) = self.classes.names.get(&rva) {
+            return Some((8, ident(n)));
         }
         if let Some((p, l, line)) = location(&self.pe, rva) {
             let path = String::from_utf8_lossy(&self.pe.at(p)[..l as usize]).replace('\\', "/");
@@ -1062,7 +1088,7 @@ pub(crate) mod tests {
         let pe = Pe::open(path)?;
         let (idx, _) = Index::open(&pe, cache, "t", &|_| {})?;
         let notes = Notes::open(cache, path, idx.hash(), pe.base)?;
-        Ok(Bin { pe, idx, notes, path: path.into(), code: Default::default(), failed: Default::default(), stamp: stamp(path)? })
+        Ok(Bin { classes: Classes::load(&pe, &idx), pe, idx, notes, path: path.into(), code: Default::default(), failed: Default::default(), stamp: stamp(path)? })
     }
 
     #[test]
