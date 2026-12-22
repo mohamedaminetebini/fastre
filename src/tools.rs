@@ -19,6 +19,7 @@ pub struct Bin {
     notes: Notes,
     path: PathBuf,
     code: Mutex<(String, String)>,
+    failed: Mutex<BTreeSet<u32>>,
     stamp: (u64, Option<SystemTime>),
 }
 
@@ -55,6 +56,14 @@ fn text_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
 }
 fn num(a: &Value, k: &str, default: usize, max: usize) -> usize {
     a[k].as_u64().map_or(default, |v| v as usize).min(max)
+}
+
+const HUGE: u32 = 100_000;
+const PART: u32 = 8192;
+
+fn leaves(i: &Instruction) -> bool {
+    use iced_x86::FlowControl::*;
+    matches!(i.flow_control(), UnconditionalBranch | IndirectBranch | Return | Exception | Interrupt)
 }
 
 fn ident(n: &str) -> String {
@@ -116,7 +125,7 @@ pub fn list() -> Value {
             &[("query", "string", "Part of a dll or function name")], &[limit, offset]),
         tool("function_info", "Summarise the function at an address: size, source files, callers, callees, imports and strings.", &[ADDRESS], &[]),
         tool("xrefs", "List the code and data that refer to an address, string, function or import.", &[ADDRESS], &[limit, offset]),
-        tool("decompile", "Show a function as C-like code, with known names, strings and notes. Types and variable names are guesses; check important details with disassemble. Code it believes can never run is left out. Usually well under a second; up to a minute for huge functions.",
+        tool("decompile", "Show a function as C-like code, with known names, strings and notes. Types and variable names are guesses; check important details with disassemble. Code it believes can never run is left out. Usually well under a second; up to a minute for large functions. Functions too large to decompile whole are shown in parts: the part containing the address.",
             &[ADDRESS], &[("limit", "integer", "Lines to show (default 400, max 3000)"), ("offset", "integer", "Lines to skip")]),
         tool("annotate", "Save a name or note for an address. Names appear in all results and work as addresses. Kept between sessions, for this exact version of the program.",
             &[ADDRESS], &[("name", "string", "New name, such as pick_gateway_url or http::Client::send; empty removes it"), ("note", "string", "What you found out; replaces the old note; empty removes it")]),
@@ -151,7 +160,7 @@ impl App {
             let (idx, built) = Index::open(&pe, &cache_dir(), &stem, &|s| eprintln!("{s}"))?;
             note = if built { "Indexed now and saved.\n" } else { "Loaded the saved index.\n" };
             let notes = Notes::open(&notes::dir(), &path, idx.hash(), pe.base)?;
-            self.bins.insert(path.clone(), Bin { pe, idx, notes, path: path.clone(), code: Default::default(), stamp: now });
+            self.bins.insert(path.clone(), Bin { pe, idx, notes, path: path.clone(), code: Default::default(), failed: Default::default(), stamp: now });
         }
         self.last = Some(path.clone());
         let b = self.bins.get_mut(&path).unwrap();
@@ -803,25 +812,63 @@ impl Bin {
     fn decompile(&self, a: &Value) -> Res {
         let rva = self.address(a)?;
         let f = self.func_of(rva).ok_or(format!("{} is not inside a known function; try read_memory", self.va(rva)))?;
-        let (start, limit) = (std::time::Instant::now(), std::time::Duration::from_secs(60));
-        let first = self.request(f, false)?;
+        let mut parts = self.parts(rva);
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if self.idx.range_at(f).is_none_or(|r| r.end - r.begin < HUGE) && !failed.contains(&f) {
+            match self.decompiled(f, None) {
+                Ok(code) => return Ok(self.show_code(a, f, &code, "")),
+                Err(e) if parts.len() < 2 => return Err(e),
+                Err(_) => failed.insert(f),
+            };
+        }
+        drop(failed);
+        let n = parts.iter().position(|p| p.contains(&rva)).ok_or("this address is not code")?;
+        let next = parts.get(n + 1).map_or(String::new(), |p| format!(" For the next part, decompile {}.", self.va(p.start)));
+        let about = format!(
+            "// This function is too large to decompile whole. This is part {} of {}: {} to {}.{next}\n// It starts with a switch listing where other parts enter; goto_ADDRESS() leaves for another part.\n// Values that only other parts use can be missing; check with disassemble.\n",
+            n + 1, parts.len(), self.va(parts[n].start), self.va(parts[n].end)
+        );
+        let code = self.decompiled(f, Some(parts.swap_remove(n)))?;
+        Ok(self.show_code(a, f, &code, &about))
+    }
+
+    fn parts(&self, rva: u32) -> Vec<std::ops::Range<u32>> {
+        let Some(r) = self.idx.range_at(rva) else { return vec![] };
+        let (mut out, mut start) = (Vec::new(), r.begin);
+        for i in decode(&self.pe, r.begin, r.end) {
+            let next = (i.next_ip() - self.pe.base) as u32;
+            if next < r.end && (next - start >= 2 * PART || leaves(&i) && next - start >= PART) {
+                out.push(start..next);
+                start = next;
+            }
+        }
+        out.push(start..r.end);
+        out
+    }
+
+    fn decompiled(&self, f: u32, part: Option<std::ops::Range<u32>>) -> Res {
+        let (start, limit) = (std::time::Instant::now(), std::time::Duration::from_secs(45));
+        let first = self.request(f, false, &part)?;
         let mut last = self.code.lock().unwrap_or_else(|e| e.into_inner());
         if last.0 != first {
             let mut result = crate::decompile::run(&first, limit);
             let retry = match &result {
-                Ok(code) => code.contains("Could not recover jumptable"),
+                Ok(code) => part.is_none() && code.contains("Could not recover jumptable"),
                 Err(e) => !e.contains("gave up"),
             };
-            let full = if retry { self.request(f, true)? } else { String::new() };
+            let full = if retry { self.request(f, true, &part)? } else { String::new() };
             if retry && full != first {
                 result = crate::decompile::run(&full, limit.saturating_sub(start.elapsed())).or(result);
             }
             *last = (first, result?);
         }
-        let code = &last.1;
+        Ok(last.1.clone())
+    }
+
+    fn show_code(&self, a: &Value, f: u32, code: &str, about: &str) -> String {
         let lines: Vec<&str> = code.lines().collect();
         let (skip, limit) = (num(a, "offset", 0, usize::MAX), num(a, "limit", 400, 3000).max(1));
-        let mut o = format!("// {}{}\n", self.label(f), self.hint(f));
+        let mut o = format!("// {}{}\n{about}", self.label(f), self.hint(f));
         if let Some(n) = self.notes.items.get(&f).filter(|n| !n.text.is_empty()) {
             let _ = writeln!(o, "// NOTE {}", n.text.replace('\n', "\n// "));
         }
@@ -831,10 +878,10 @@ impl Bin {
         if skip.saturating_add(limit) < lines.len() {
             let _ = writeln!(o, "// ... {} more lines; pass offset={}", lines.len() - skip - limit, skip + limit);
         }
-        Ok(o)
+        o
     }
 
-    fn request(&self, f: u32, all_switches: bool) -> Res {
+    fn request(&self, f: u32, all_switches: bool, part: &Option<std::ops::Range<u32>>) -> Res {
         let dir = crate::decompile::folder()?;
         let plain = |p: &Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
         let mut q = format!("spec {}\nfile {}\nabi {}\n", plain(&dir.join("spec")), plain(&self.path), if self.pe.is_go() { "golang" } else { "windows" });
@@ -846,12 +893,27 @@ impl Bin {
         let fname = |r: u32| self.name(r).map_or(format!("fn_{:x}", va(r)), |n| ident(&n));
         let (mut funcs, mut noret, mut returns, mut data, mut read) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeMap::new(), BTreeSet::new());
         let pieces = self.idx.pieces(f);
+        let elsewhere = |t: u32| part.as_ref().is_some_and(|p| !p.contains(&t)) && self.func_of(t) == Some(f);
+        let mut exits: BTreeSet<u32> = part.iter().map(|p| p.end).filter(|&t| elsewhere(t)).collect();
+        let entries = part.as_ref().map_or(vec![], |p| self.entries(f, &pieces, p, !all_switches));
         for p in &pieces {
+            if let Some(shown) = part {
+                for (a, b) in [(p.begin, p.end.min(shown.start)), (p.begin.max(shown.end), p.end)] {
+                    if a < b {
+                        let _ = writeln!(q, "hide {:x} {:x}", va(a), va(b));
+                    }
+                }
+            }
             let code: Vec<Instruction> = decode(&self.pe, p.begin, p.end).collect();
             for (n, i) in code.iter().enumerate() {
+                if elsewhere((i.ip() - base) as u32) {
+                    continue;
+                }
                 let is_jump = i.flow_control() == iced_x86::FlowControl::UnconditionalBranch;
                 for (t, k) in refs(&self.pe, i).into_iter().flatten() {
-                    if k == CALL || k == JUMP {
+                    if k == JUMP && elsewhere(t) {
+                        exits.insert(t);
+                    } else if k == CALL || k == JUMP {
                         if self.func_of(t) == Some(f) && t != f {
                             continue;
                         }
@@ -873,7 +935,8 @@ impl Bin {
                         let _ = writeln!(q, "note {:x} copies or compares text from \"{}\"", i.ip(), cut(&t.text, 200).replace("*/", "* /"));
                     }
                 }
-                if let Some(targets) = self.switch_targets(&code, n, f, all_switches) {
+                if let Some(targets) = self.switch_targets(&code, n, f, all_switches || part.is_some()) {
+                    exits.extend(targets.iter().filter(|&&t| elsewhere(t)));
                     let list: Vec<String> = targets.iter().map(|&t| format!("{:x}", va(t))).collect();
                     let _ = writeln!(q, "switch {:x} {}", i.ip(), list.join(" "));
                 }
@@ -885,7 +948,12 @@ impl Bin {
                 let _ = writeln!(q, "note {:x} {}", va(*r), n.text.replace("*/", "* /").replace(['\n', '\r'], " "));
             }
         }
-        funcs.remove(&f);
+        if entries.is_empty() {
+            funcs.remove(&f);
+        }
+        for t in exits {
+            let _ = writeln!(q, "exit {0:x} goto_{0:x}", va(t));
+        }
         for t in funcs {
             let _ = writeln!(q, "func {:x} {}", va(t), fname(t));
             if self.is_stack_probe(t) {
@@ -899,7 +967,31 @@ impl Bin {
             let _ = writeln!(q, "{d}");
         }
         let _ = writeln!(q, "go {:x} {}", va(f), fname(f));
+        if !entries.is_empty() {
+            let list: Vec<String> = entries.iter().map(|&t| format!("{:x}", va(t))).collect();
+            q.truncate(q.trim_end().rfind('\n').map_or(0, |n| n + 1));
+            let _ = writeln!(q, "parts {}\ngo {:x} {}_part", list.join(" "), va(f), fname(f));
+        }
         Ok(q)
+    }
+
+    fn entries(&self, f: u32, pieces: &[Range], part: &std::ops::Range<u32>, unreferenced: bool) -> Vec<u32> {
+        let (mut inside, mut out, mut heads) = (BTreeSet::new(), BTreeSet::from([part.start]), Vec::new());
+        for p in pieces {
+            let code: Vec<Instruction> = decode(&self.pe, p.begin, p.end).collect();
+            for (n, i) in code.iter().enumerate() {
+                let at = (i.ip() - self.pe.base) as u32;
+                let jump = refs(&self.pe, i).into_iter().flatten().filter(|r| r.1 == JUMP).map(|r| r.0);
+                let targets = jump.chain(self.switch_targets(&code, n, f, true).into_iter().flatten()).filter(|t| part.contains(t));
+                if part.contains(&at) { inside.extend(targets) } else { out.extend(targets) }
+                let padding = matches!(i.mnemonic(), iced_x86::Mnemonic::Int3 | iced_x86::Mnemonic::Nop);
+                if n > 0 && part.contains(&at) && !padding && code[..n].iter().rev().find(|x| x.mnemonic() != iced_x86::Mnemonic::Nop).is_some_and(leaves) {
+                    heads.push(at);
+                }
+            }
+        }
+        out.extend(heads.into_iter().filter(|h| unreferenced && !inside.contains(h)));
+        out.into_iter().collect()
     }
 
     fn switch_targets(&self, code: &[Instruction], n: usize, f: u32, checked_too: bool) -> Option<Vec<u32>> {
@@ -970,7 +1062,7 @@ pub(crate) mod tests {
         let pe = Pe::open(path)?;
         let (idx, _) = Index::open(&pe, cache, "t", &|_| {})?;
         let notes = Notes::open(cache, path, idx.hash(), pe.base)?;
-        Ok(Bin { pe, idx, notes, path: path.into(), code: Default::default(), stamp: stamp(path)? })
+        Ok(Bin { pe, idx, notes, path: path.into(), code: Default::default(), failed: Default::default(), stamp: stamp(path)? })
     }
 
     #[test]
@@ -1100,6 +1192,28 @@ pub(crate) mod tests {
         b.annotate(&json!({"address": b.va(f), "name": "token_info", "note": "reads */ the token"})).unwrap();
         let c = b.decompile(&json!({"address": "token_info", "limit": 3000})).unwrap();
         assert!(c.contains("token_info(") && c.contains("GetTokenInformation") && c.contains("NOTE reads"), "{c}");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn large_functions_are_shown_in_parts() {
+        let d = setup("parts");
+        let b = open(&system("ntdll.dll"), &d).unwrap();
+        let r = *b.idx.ranges().iter().filter(|r| r.func == r.begin).max_by_key(|r| r.end - r.begin).unwrap();
+        let parts = b.parts(r.begin);
+        assert!(parts.len() > 1 && parts[0].start == r.begin && parts.last().unwrap().end == r.end);
+        assert!(parts.windows(2).all(|p| p[0].end == p[1].start && b.parts(p[1].start) == parts));
+        if crate::decompile::folder().is_ok() {
+            b.failed.lock().unwrap().insert(r.begin);
+            for p in &parts {
+                let c = b.decompile(&json!({"address": b.va(p.start), "limit": 3000})).unwrap();
+                assert!(c.contains(&format!("of {}: {} to {}", parts.len(), b.va(p.start), b.va(p.end))), "{c}");
+                for i in decode(&b.pe, p.start, p.end).filter(|i| i.is_call_near()) {
+                    let t = b.pe.to_rva(i.near_branch64()).unwrap();
+                    assert!(c.contains(&b.name(t).map_or(format!("{:x}", i.near_branch64()), |n| ident(&n))), "call at {:x} is missing", i.ip());
+                }
+            }
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 

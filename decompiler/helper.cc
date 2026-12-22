@@ -1,4 +1,5 @@
 #include "libdecomp.hh"
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <thread>
@@ -6,12 +7,16 @@
 using namespace std;
 using namespace ghidra;
 
+static const uintb EXIT = 0x40000000;
+
 struct Sec { uintb va, off, fsize, msize; bool ro; };
 
 class PeImage : public LoadImage {
   ifstream file;
 public:
   vector<Sec> secs;
+  vector<pair<uintb, uintb>> hidden;
+  uintb dispatcher = 0;
   AddrSpace *space = nullptr;
   explicit PeImage(const string &f) : LoadImage(f), file(f, ios::binary) {
     if (!file) throw LowlevelError("cannot open " + f);
@@ -19,6 +24,15 @@ public:
   void loadFill(uint1 *ptr, int4 size, const Address &addr) override {
     memset(ptr, 0, size);
     uintb a = addr.getOffset();
+    if (dispatcher && a == dispatcher) {
+      memcpy(ptr, "\xff\xe0", min(size, 2));
+      return;
+    }
+    for (auto &h : hidden)
+      if (a >= h.first && a < h.second) {
+        memcpy(ptr, "\xe9\xfb\xff\xff\x3f", min(size, 5));
+        return;
+      }
     bool any = false;
     for (const Sec &s : secs) {
       if (a >= s.va + s.msize || a + size <= s.va) continue;
@@ -75,14 +89,39 @@ class PeArch : public SleighArchitecture {
     ((PeImage *)loader)->space = getDefaultCodeSpace();
   }
 public:
+  void dispatch(uintb at) { ((PeImage *)loader)->dispatcher = at; }
+  void hide(uintb from, uintb to) { ((PeImage *)loader)->hidden.push_back({from, to}); }
   PeArch(const string &f, const string &abi, const vector<Sec> &s, ostream *err)
     : SleighArchitecture(f, "x86:LE:64:default:" + abi, err), secs(s) {}
 };
+
+struct Repeats : Action {
+  static void set(Action *a, bool on) {
+    uint4 Action::*f = &Repeats::flags;
+    a->*f = on ? a->*f | rule_repeatapply : a->*f & ~uint4(rule_repeatapply);
+  }
+};
+
+static void analyse(Funcdata &fd, chrono::steady_clock::time_point deadline)
+{
+  Action *all = fd.getArch()->allacts.getCurrent();
+  all->reset(fd);
+  all->setBreakPoint(Action::break_start, "heritage");
+  int4 typed = 0;
+  bool hurry = false;
+  while (all->perform(fd) < 0) {
+    typed = fd.hasTypeRecoveryStarted() ? typed + 1 : 0;
+    hurry = typed > 3 && chrono::steady_clock::now() > deadline;
+    for (const char *loop : {"mainloop", "fullloop"}) Repeats::set(all->getSubAction(loop), !hurry);
+  }
+  if (hurry) fd.warningHeader("Simplified less than usual to finish in time");
+}
 
 struct Item { string kind, name; uintb va = 0, size = 0; };
 
 static int run(void)
 {
+  auto deadline = chrono::steady_clock::now() + chrono::seconds(25);
   string line, spec, path, abi = "windows";
   vector<Sec> secs;
   vector<Item> items;
@@ -103,7 +142,7 @@ static int run(void)
       secs.push_back(c);
       continue;
     }
-    if (it.kind == "data") s >> it.size;
+    if (it.kind == "data" || it.kind == "hide") s >> it.size;
     s >> ws;
     getline(s, it.name);
     items.push_back(it);
@@ -120,6 +159,14 @@ static int run(void)
   Scope *glb = arch.symboltab->getGlobalScope();
   Item go = items.back();
   items.pop_back();
+  if (!items.empty() && items.back().kind == "parts") {
+    Item &p = items.back();
+    ostringstream all;
+    all << hex << p.va << " " << p.name;
+    go.va += EXIT;
+    arch.dispatch(go.va);
+    p = Item{"switch", all.str(), go.va};
+  }
   Funcdata *fd = glb->addFunction(Address(ram, go.va), go.name)->getFunction();
   auto func = [&](const Item &i) {
     Funcdata *f = glb->findFunction(Address(ram, i.va));
@@ -143,6 +190,11 @@ static int run(void)
         int4 id = arch.pcodeinjectlib->getPayloadId(InjectPayload::CALLFIXUP_TYPE, i.name);
         if (id >= 0) func(i)->getFuncProto().setInjectId(id);
       }
+      else if (i.kind == "hide") arch.hide(i.va, i.size);
+      else if (i.kind == "exit") {
+        glb->addFunction(Address(ram, i.va + EXIT), i.name);
+        fd->getOverride().insertFlowOverride(a, "callreturn");
+      }
       else if (i.kind == "tail") fd->getOverride().insertFlowOverride(a, "callreturn");
       else if (i.kind == "import") {
         Address e(ram, ext += 16);
@@ -159,9 +211,7 @@ static int run(void)
     }
   }
   fd->followFlow(Address(ram, 0), Address(ram, ram->getHighest()));
-  arch.allacts.getCurrent()->reset(*fd);
-  int4 res = arch.allacts.getCurrent()->perform(*fd);
-  if (res < 0) { cerr << "decompilation stopped early\n"; return 1; }
+  analyse(*fd, deadline);
   arch.print->setOutputStream(&cout);
   arch.print->setMaxLineSize(140);
   arch.print->setInstructionComment(Comment::user2 | Comment::warning);
@@ -172,7 +222,7 @@ static int run(void)
 
 int main(void)
 {
-  thread([] { this_thread::sleep_for(chrono::seconds(70)); quick_exit(1); }).detach();
+  thread([] { this_thread::sleep_for(chrono::seconds(60)); quick_exit(1); }).detach();
   int rc;
   try { rc = run(); }
   catch (LowlevelError &e) { cerr << e.explain << "\n"; rc = 1; }
